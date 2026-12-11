@@ -49,3 +49,10 @@
 - [x] Sign with Developer ID and notarize
 - [x] Build the DMG
 - [x] Publish the GitHub release
+
+## Version 1.1.1
+
+- [x] Hide Icons: repaint as soon as the wallpaper changes by watching the wallpaper store
+- [x] Build and install on this Mac
+- [x] Bump the version to 1.1.1
+- [x] Commit and push to GitHub
