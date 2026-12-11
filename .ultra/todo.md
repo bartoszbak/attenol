@@ -56,3 +56,6 @@
 - [x] Build and install on this Mac
 - [x] Bump the version to 1.1.1
 - [x] Commit and push to GitHub
+- [x] Sign with Developer ID and notarize
+- [x] Build the DMG
+- [x] Publish the GitHub release
