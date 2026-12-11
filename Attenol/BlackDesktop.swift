@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 
 enum HideMode: String, CaseIterable {
     case wallpaperAndIcons
@@ -36,13 +37,14 @@ final class BlackDesktop {
     private var wallpaperTimer: Timer?
     private var wallpaperStore: DispatchSourceFileSystemObject?
     private var isShown = false
+    private var askedToCapture = false
 
     func show() {
         isShown = true
         cover()
         observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { $0.cover() }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification) { $0.paint() }
-        wallpaperTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        wallpaperTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.paint() }
         }
         watchWallpaperStore()
@@ -112,6 +114,7 @@ final class BlackDesktop {
             cover.isReleasedWhenClosed = false
             cover.ignoresMouseEvents = mode == .wallpaper
             cover.contentView?.wantsLayer = true
+            cover.alphaValue = mode == .icons && CGPreflightScreenCaptureAccess() ? 0 : 1
             cover.setFrame(screen.frame, display: false)
             return cover
         }
@@ -120,29 +123,92 @@ final class BlackDesktop {
     }
 
     private func paint() {
+        guard mode == .icons else {
+            for cover in covers {
+                cover.contentView?.layer?.contents = nil
+                cover.contentView?.layer?.backgroundColor = .black
+            }
+            return
+        }
+        guard canCapture else {
+            covers.forEach(paintFromFile)
+            return
+        }
+        Task { await paintFromScreen() }
+    }
+
+    private var canCapture: Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        guard !askedToCapture, hasWallpaperApp else { return false }
+        askedToCapture = true
+        return CGRequestScreenCaptureAccess()
+    }
+
+    private var hasWallpaperApp: Bool {
+        let icons = Int(CGWindowLevelForKey(.desktopIconWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[CFString: Any]] ?? []
+        return windows.contains { window in
+            guard let layer = window[kCGWindowLayer] as? Int, layer < icons,
+                let pid = window[kCGWindowOwnerPID] as? pid_t, pid != ProcessInfo.processInfo.processIdentifier,
+                let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+            else { return false }
+            return !bundle.hasPrefix("com.apple.")
+        }
+    }
+
+    private func paintFromScreen() async {
+        let icons = Int(CGWindowLevelForKey(.desktopIconWindow))
+        let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let beneath = content?.windows.filter { $0.windowLayer < icons } ?? []
         for cover in covers {
-            guard let layer = cover.contentView?.layer else { continue }
-            guard mode == .icons, let screen = cover.screen ?? NSScreen.main,
-                let url = NSWorkspace.shared.desktopImageURL(for: screen),
-                let image = NSImage(contentsOf: url)
+            guard let screen = cover.screen,
+                let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                let display = content?.displays.first(where: { $0.displayID == id })
             else {
-                layer.contents = nil
-                layer.backgroundColor = .black
+                paintFromFile(cover)
                 continue
             }
-            let options = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
-            let scaling = (options[.imageScaling] as? NSNumber)
-                .flatMap { NSImageScaling(rawValue: $0.uintValue) } ?? .scaleProportionallyUpOrDown
-            let clips = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
-            switch scaling {
-            case .scaleAxesIndependently: layer.contentsGravity = .resize
-            case .scaleNone: layer.contentsGravity = .center
-            default: layer.contentsGravity = clips ? .resizeAspectFill : .resizeAspect
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int(screen.frame.width * screen.backingScaleFactor)
+            configuration.height = Int(screen.frame.height * screen.backingScaleFactor)
+            configuration.showsCursor = false
+            let image = try? await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(display: display, including: beneath), configuration: configuration
+            )
+            guard isShown, mode == .icons, covers.contains(cover) else { continue }
+            guard let image, let layer = cover.contentView?.layer else {
+                paintFromFile(cover)
+                continue
             }
-            layer.masksToBounds = true
-            layer.contentsScale = screen.backingScaleFactor
-            layer.backgroundColor = ((options[.fillColor] as? NSColor) ?? .black).cgColor
+            layer.contentsGravity = .resize
             layer.contents = image
+            cover.alphaValue = 1
         }
+    }
+
+    private func paintFromFile(_ cover: NSWindow) {
+        cover.alphaValue = 1
+        guard let layer = cover.contentView?.layer else { return }
+        guard let screen = cover.screen ?? NSScreen.main,
+            let url = NSWorkspace.shared.desktopImageURL(for: screen),
+            let image = NSImage(contentsOf: url)
+        else {
+            layer.contents = nil
+            layer.backgroundColor = .black
+            return
+        }
+        let options = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
+        let scaling = (options[.imageScaling] as? NSNumber)
+            .flatMap { NSImageScaling(rawValue: $0.uintValue) } ?? .scaleProportionallyUpOrDown
+        let clips = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
+        switch scaling {
+        case .scaleAxesIndependently: layer.contentsGravity = .resize
+        case .scaleNone: layer.contentsGravity = .center
+        default: layer.contentsGravity = clips ? .resizeAspectFill : .resizeAspect
+        }
+        layer.masksToBounds = true
+        layer.contentsScale = screen.backingScaleFactor
+        layer.backgroundColor = ((options[.fillColor] as? NSColor) ?? .black).cgColor
+        layer.contents = image
     }
 }
