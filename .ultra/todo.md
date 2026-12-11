@@ -59,3 +59,11 @@
 - [x] Sign with Developer ID and notarize
 - [x] Build the DMG
 - [x] Publish the GitHub release
+
+## Version 1.2
+
+- [x] Hide Icons: cover the icons with a live picture of whatever is drawn beneath them, so wallpaper apps like Sunstill match
+  - [x] Ask for Screen Recording only when another app draws the wallpaper; without it, fall back to the system wallpaper file
+- [x] Build and install on this Mac
+- [x] Bump the version to 1.2
+- [x] Commit and push to GitHub
