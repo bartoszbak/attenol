@@ -34,6 +34,7 @@ final class BlackDesktop {
     private var covers: [NSWindow] = []
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var wallpaperTimer: Timer?
+    private var wallpaperStore: DispatchSourceFileSystemObject?
     private var isShown = false
 
     func show() {
@@ -44,6 +45,7 @@ final class BlackDesktop {
         wallpaperTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.paint() }
         }
+        watchWallpaperStore()
     }
 
     func hide() {
@@ -52,8 +54,29 @@ final class BlackDesktop {
         observers = []
         wallpaperTimer?.invalidate()
         wallpaperTimer = nil
+        wallpaperStore?.cancel()
+        wallpaperStore = nil
         covers.forEach { $0.close() }
         covers = []
+    }
+
+    private func watchWallpaperStore() {
+        let store = URL.applicationSupportDirectory.appending(path: "com.apple.wallpaper/Store").path
+        let descriptor = open(store, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            for delay in [0.3, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    MainActor.assumeIsolated { self?.paint() }
+                }
+            }
+        }
+        source.setCancelHandler { close(descriptor) }
+        source.resume()
+        wallpaperStore = source
     }
 
     private func observe(
