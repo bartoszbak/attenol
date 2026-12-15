@@ -77,3 +77,11 @@
   - [x] Replace every pointer shape — arrow, text, links, move, resize — not only the arrow
   - [x] Remember the choice between launches
 - [x] Build and install on this Mac
+
+## Version 1.3
+
+- [x] Bump the version to 1.3
+- [ ] Commit and push to GitHub
+- [ ] Sign with Developer ID and notarize
+- [ ] Build the DMG
+- [ ] Publish the GitHub release
