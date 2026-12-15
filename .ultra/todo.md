@@ -43,6 +43,7 @@
   - [x] Icons only: cover the icons with a copy of the wallpaper
   - [x] Wallpaper only: black cover below the desktop icons
   - [x] Remember the choice between launches
+  - [x] Hide the system pointer again whenever another app shows it, so two cursors never linger
 - [x] Bump the version to 1.1
 - [x] Build and install on this Mac
 - [x] Commit and push to GitHub
@@ -67,3 +68,12 @@
 - [x] Build and install on this Mac
 - [x] Bump the version to 1.2
 - [x] Commit and push to GitHub
+
+## Custom cursor
+
+- [x] "Use Custom Cursor" menu option that swaps the pointer for the Attenol cursor
+  - [x] Draw the cursor from the SVG path, black with a white outline
+  - [x] Restore the system arrow when the option is turned off or the app quits
+  - [x] Replace every pointer shape — arrow, text, links, move, resize — not only the arrow
+  - [x] Remember the choice between launches
+- [x] Build and install on this Mac

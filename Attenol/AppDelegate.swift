@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let toggleItem = NSMenuItem(title: "", action: #selector(toggle), keyEquivalent: "")
     private let desktop = BlackDesktop()
     private let focus = Focus()
+    private let cursor = CustomCursor()
+    private let cursorItem = NSMenuItem(title: "Use Custom Cursor", action: #selector(toggleCursor), keyEquivalent: "")
     private var isActive = false
     private var modeItems: [NSMenuItem] = []
 
@@ -23,6 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         modeItems.forEach(menu.addItem)
         menu.addItem(.separator())
+        cursorItem.target = self
+        menu.addItem(cursorItem)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
             menu.addItem(.separator())
@@ -33,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(clicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        cursor.update()
         refresh()
     }
 
@@ -51,9 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func clicked() {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            cursor.suspend()
             statusItem.menu = menu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
+            cursor.resume()
         } else {
             toggle()
         }
@@ -76,11 +84,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
     }
 
+    @objc private func toggleCursor() {
+        cursor.isEnabled.toggle()
+        refresh()
+    }
+
     private func refresh() {
         toggleItem.title = isActive ? "Pause" : "Start"
         for item in modeItems {
             item.state = item.representedObject as? HideMode == desktop.mode ? .on : .off
         }
+        cursorItem.state = cursor.isEnabled ? .on : .off
         statusItem.button?.image = Self.icon(filled: isActive)
     }
 
