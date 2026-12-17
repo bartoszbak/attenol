@@ -105,3 +105,11 @@
   - [x] Hold it over the Dock with the Dock cursor override, and refresh after app switches, wake and display changes
   - [x] Save the system cursors before replacing them and put them back when the option is turned off or Attenol quits
 - [x] Build and install on this Mac
+
+## Version 1.3.2
+
+- [x] Bump the version to 1.3.2
+- [x] Commit and push to GitHub
+- [ ] Sign with Developer ID and notarize
+- [ ] Build the DMG
+- [ ] Publish the GitHub release
