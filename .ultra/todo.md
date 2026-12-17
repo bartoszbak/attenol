@@ -87,3 +87,11 @@
 - [x] Sign with Developer ID and notarize
 - [x] Build the DMG
 - [x] Publish the GitHub release
+
+## Version 1.3.1
+
+- [x] Bump the version to 1.3.1
+- [x] Commit and push to GitHub
+- [ ] Sign with Developer ID and notarize
+- [ ] Build the DMG
+- [ ] Publish the GitHub release
