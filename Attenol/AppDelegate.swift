@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if cursor.isEnabled { cursor.restore() }
         guard isActive else { return .terminateNow }
         isActive = false
         desktop.hide()
@@ -57,11 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func clicked() {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
-            cursor.suspend()
             statusItem.menu = menu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
-            cursor.resume()
         } else {
             toggle()
         }

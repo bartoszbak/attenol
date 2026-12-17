@@ -1,15 +1,13 @@
 import AppKit
-import Carbon
 
 @MainActor
 final class CustomCursor {
     private static let key = "useCustomCursor"
-    private static let side: CGFloat = 20
+    private static let appliedKey = "customCursorApplied"
+    private static let side: CGFloat = 17
     private static let tip = CGPoint(x: 14.5, y: 14.5)
-    private static let events: NSEvent.EventTypeMask = [
-        .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
-    ]
+    private static let ownName = "com.bartbak.attenol.cursor"
+    private static let kept: Set<String> = ["com.apple.coregraphics.Empty"]
 
     var isEnabled = UserDefaults.standard.bool(forKey: key) {
         didSet {
@@ -19,165 +17,114 @@ final class CustomCursor {
         }
     }
 
-    private let windowServer = WindowServer()
-    private var window: NSWindow?
-    private var monitors: [Any] = []
-    private var idleTimer: Timer?
-    private var burstTimer: Timer?
-    private var lastMove = Date.distantPast
-    private var hides = 0
-    private var ownSeed: Int32?
-    private lazy var pointer = NSCursor(
-        image: Self.image(NSSize(width: Self.side, height: Self.side)),
-        hotSpot: NSPoint(x: Self.tip.x * Self.side / 180, y: Self.tip.y * Self.side / 180)
-    )
-    private var isSuspended = false
+    private let server = CursorServer()
+    private var watcher: SeedWatcher?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
 
     func update() {
-        if isEnabled && !isSuspended {
-            start()
-        } else {
-            stop()
+        if isEnabled {
+            apply()
+        } else if watcher != nil || UserDefaults.standard.bool(forKey: Self.appliedKey) {
+            restore()
         }
     }
 
-    func suspend() {
-        isSuspended = true
-        update()
-    }
-
-    func resume() {
-        isSuspended = false
-        update()
-    }
-
-    private func start() {
-        guard monitors.isEmpty else { return }
-        windowServer.letCursorChangeInBackground()
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: Self.events, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.moved() }
-        }) {
-            monitors.append(global)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: Self.events, handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.moved() }
-            return event
-        }) {
-            monitors.append(local)
-        }
-        idleTimer = schedule(every: 1.0 / 30) { $0.follow() }
-        follow()
-    }
-
-    private func moved() {
-        lastMove = .now
-        follow()
-        guard burstTimer == nil else { return }
-        burstTimer = schedule(every: 1.0 / 60) { cursor in
-            if Date.now.timeIntervalSince(cursor.lastMove) > 0.5 {
-                cursor.burstTimer?.invalidate()
-                cursor.burstTimer = nil
+    func restore() {
+        observers.forEach { $0.removeObserver($1) }
+        observers = []
+        watcher?.stop()
+        watcher = nil
+        server.unregisterAll()
+        for name in server.namedCursors() where !Self.kept.contains(name) {
+            if let original = Backup.load(name) {
+                server.register(name, original)
             }
-            cursor.follow()
+        }
+        server.remove(Self.ownName)
+        server.setDockOverride(false)
+        server.refresh()
+        UserDefaults.standard.set(false, forKey: Self.appliedKey)
+    }
+
+    private func apply() {
+        server.letCursorChangeInBackground()
+        let cursor = Self.cursor()
+        let named = server.namedCursors().filter { !Self.kept.contains($0) }
+        for name in named {
+            if let current = server.copy(name), !current.matches(cursor) {
+                Backup.save(name, current)
+            }
+        }
+        server.unregisterAll()
+        for name in named + (0...43).map({ "com.apple.cursor.\($0)" }) + [Self.ownName] {
+            server.register(name, cursor)
+            server.setCurrent(name)
+        }
+        server.setCurrent(Self.ownName)
+        server.setDockOverride(true)
+        server.refresh()
+        UserDefaults.standard.set(true, forKey: Self.appliedKey)
+        if watcher == nil {
+            let watcher = SeedWatcher(server: server, name: Self.ownName)
+            watcher.start()
+            self.watcher = watcher
+        }
+        if observers.isEmpty {
+            observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didActivateApplicationNotification) { cursor in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    MainActor.assumeIsolated { cursor.refresh() }
+                }
+            }
+            observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { $0.update() }
+            observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { $0.update() }
         }
     }
 
-    private func schedule(every interval: TimeInterval, _ action: @escaping @MainActor (CustomCursor) -> Void) -> Timer {
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+    private func refresh() {
+        guard watcher != nil else { return }
+        server.setCurrent(Self.ownName)
+        server.setDockOverride(true)
+        server.refresh()
+    }
+
+    private func observe(
+        _ center: NotificationCenter, _ name: Notification.Name, _ action: @escaping @MainActor (CustomCursor) -> Void
+    ) {
+        let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 if let self { action(self) }
             }
         }
-        timer.tolerance = interval / 5
-        RunLoop.main.add(timer, forMode: .common)
-        return timer
+        observers.append((center, observer))
     }
 
-    private func stop() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors = []
-        idleTimer?.invalidate()
-        idleTimer = nil
-        burstTimer?.invalidate()
-        burstTimer = nil
-        showSystemCursor()
-        window?.orderOut(nil)
-        if ownSeed != nil {
-            ownSeed = nil
-            NSCursor.arrow.set()
-        }
-    }
-
-    private func follow() {
-        if windowServer.cursorSeed() != ownSeed {
-            pointer.set()
-            ownSeed = windowServer.cursorSeed()
-        }
-        guard !IsSecureEventInputEnabled() else {
-            showSystemCursor()
-            window?.orderOut(nil)
-            return
-        }
-        let window = self.window ?? makeWindow()
-        let mouse = NSEvent.mouseLocation
-        let scale = Self.side / 180
-        window.setFrameOrigin(NSPoint(x: mouse.x - Self.tip.x * scale, y: mouse.y - Self.side + Self.tip.y * scale))
-        if !window.isVisible { window.orderFrontRegardless() }
-        hideSystemCursor()
-    }
-
-    private func hideSystemCursor() {
-        guard hides == 0 || windowServer.isCursorVisible() else { return }
-        CGDisplayHideCursor(CGMainDisplayID())
-        hides += 1
-    }
-
-    private func showSystemCursor() {
-        for _ in 0..<hides {
-            CGDisplayShowCursor(CGMainDisplayID())
-        }
-        hides = 0
-    }
-
-    private func makeWindow() -> NSWindow {
-        let size = NSSize(width: Self.side, height: Self.side)
-        let window = NSPanel(
-            contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        window.level = NSWindow.Level(Int(CGWindowLevelForKey(.cursorWindow)))
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
-        let view = NSImageView(frame: NSRect(origin: .zero, size: size))
-        view.image = Self.image(size)
-        view.imageScaling = .scaleNone
-        window.contentView = view
-        self.window = window
-        return window
-    }
-
-    private static func image(_ size: NSSize) -> NSImage {
-        NSImage(size: size, flipped: true) { bounds in
-            let transform = AffineTransform(scale: bounds.width / 180)
+    private static func cursor() -> CursorImages {
+        let size = CGSize(width: side, height: side)
+        let images = [1, 2, 5, 10].compactMap { scale -> CGImage? in
+            let pixels = Int(side) * scale
+            guard let context = CGContext(
+                data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            context.translateBy(x: 0, y: CGFloat(pixels))
+            context.scaleBy(x: CGFloat(pixels) / 180, y: -CGFloat(pixels) / 180)
             let outline = shape()
-            outline.transform(using: transform)
-            outline.lineWidth = 20 * bounds.width / 180
+            outline.lineWidth = 20
             outline.lineJoinStyle = .round
             NSColor.white.setStroke()
             outline.stroke()
-            let body = shape()
-            body.transform(using: transform)
             NSColor.black.setFill()
-            body.fill()
-            return true
+            shape().fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return context.makeImage()
         }
+        return CursorImages(
+            size: size, hotSpot: CGPoint(x: tip.x * side / 180, y: tip.y * side / 180),
+            frames: 1, duration: 0, images: images
+        )
     }
 
     private static func shape() -> NSBezierPath {
@@ -217,36 +164,189 @@ final class CustomCursor {
     }
 }
 
-@MainActor
-private final class WindowServer {
+struct CursorImages {
+    var size: CGSize
+    var hotSpot: CGPoint
+    var frames: Int
+    var duration: Double
+    var images: [CGImage]
+
+    func matches(_ other: CursorImages) -> Bool {
+        size == other.size && hotSpot == other.hotSpot
+    }
+}
+
+private enum Backup {
+    private static var folder: URL {
+        URL.applicationSupportDirectory.appending(path: "Attenol/Cursors", directoryHint: .isDirectory)
+    }
+
+    static func save(_ name: String, _ cursor: CursorImages) {
+        let pictures = cursor.images.compactMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+        guard pictures.count == cursor.images.count else { return }
+        let record: [String: Any] = [
+            "width": cursor.size.width, "height": cursor.size.height,
+            "hotX": cursor.hotSpot.x, "hotY": cursor.hotSpot.y,
+            "frames": cursor.frames, "duration": cursor.duration, "images": pictures,
+        ]
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: record, format: .binary, options: 0)
+        else { return }
+        try? data.write(to: folder.appending(path: name + ".plist"))
+    }
+
+    static func load(_ name: String) -> CursorImages? {
+        guard let data = try? Data(contentsOf: folder.appending(path: name + ".plist")),
+            let record = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+            let width = record["width"] as? Double, let height = record["height"] as? Double,
+            let hotX = record["hotX"] as? Double, let hotY = record["hotY"] as? Double,
+            let frames = record["frames"] as? Int, let duration = record["duration"] as? Double,
+            let pictures = record["images"] as? [Data]
+        else { return nil }
+        let images = pictures.compactMap { NSBitmapImageRep(data: $0)?.cgImage }
+        guard images.count == pictures.count, !images.isEmpty else { return nil }
+        return CursorImages(
+            size: CGSize(width: width, height: height), hotSpot: CGPoint(x: hotX, y: hotY),
+            frames: frames, duration: duration, images: images
+        )
+    }
+}
+
+private final class SeedWatcher: @unchecked Sendable {
+    private let server: CursorServer
+    private let name: String
+    private let lock = NSLock()
+    private var running = true
+    private let finished = DispatchSemaphore(value: 0)
+
+    init(server: CursorServer, name: String) {
+        self.server = server
+        self.name = name
+    }
+
+    func start() {
+        let thread = Thread { [self] in
+            var last: Int32 = -1
+            var hurryUntil = Date.distantPast
+            while lock.withLock({ running }) {
+                let seed = server.seed()
+                if seed != last {
+                    server.setCurrent(name)
+                    last = server.seed()
+                    hurryUntil = Date.now.addingTimeInterval(0.3)
+                }
+                usleep(Date.now < hurryUntil ? 500 : 4000)
+            }
+            finished.signal()
+        }
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    func stop() {
+        lock.withLock { running = false }
+        _ = finished.wait(timeout: .now() + 0.1)
+    }
+}
+
+private final class CursorServer: @unchecked Sendable {
     private typealias Connection = @convention(c) () -> Int32
     private typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
-    private typealias Visible = @convention(c) () -> Int32
+    private typealias Register = @convention(c) (
+        Int32, UnsafePointer<CChar>, Bool, Bool, CGSize, CGPoint, UInt, CGFloat, CFArray, UnsafeMutablePointer<Int32>
+    ) -> Int32
+    private typealias Copy = @convention(c) (
+        Int32, UnsafePointer<CChar>, UnsafeMutablePointer<CGSize>, UnsafeMutablePointer<CGPoint>,
+        UnsafeMutablePointer<UInt>, UnsafeMutablePointer<CGFloat>, UnsafeMutablePointer<Unmanaged<CFArray>?>
+    ) -> Int32
+    private typealias SetRegistered = @convention(c) (Int32, UnsafePointer<CChar>, UnsafeMutablePointer<Int32>) -> Int32
+    private typealias Remove = @convention(c) (Int32, UnsafePointer<CChar>, Bool) -> Int32
+    private typealias WithConnection = @convention(c) (Int32) -> Int32
+    private typealias WithNumber = @convention(c) (Int32, Int32) -> Int32
+    private typealias WithFlag = @convention(c) (Int32, Bool) -> Void
+    private typealias GetScale = @convention(c) (Int32, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetScale = @convention(c) (Int32, Float) -> Int32
+    private typealias Name = @convention(c) (Int32) -> UnsafePointer<CChar>?
     private typealias Seed = @convention(c) () -> Int32
 
-    private let handle = UnsafeMutableRawPointer(bitPattern: -2)
-    private var changesInBackground = false
-    private lazy var visible: Visible? = dlsym(handle, "CGCursorIsVisible").map { unsafeBitCast($0, to: Visible.self) }
-
-    private lazy var seed: Seed? = dlsym(handle, "CGSCurrentCursorSeed").map { unsafeBitCast($0, to: Seed.self) }
-
-    func cursorSeed() -> Int32 {
-        seed?() ?? 0
+    private static func load<T>(_ name: String, _ type: T.Type) -> T? {
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name).map { unsafeBitCast($0, to: type) }
     }
 
-    func isCursorVisible() -> Bool {
-        visible.map { $0() != 0 } ?? false
-    }
+    private let connection = load("CGSMainConnectionID", Connection.self)?() ?? 0
+    private let setProperty = load("CGSSetConnectionProperty", SetProperty.self)
+    private let registerImages = load("CGSRegisterCursorWithImages", Register.self)
+    private let copyImages = load("CGSCopyRegisteredCursorImages", Copy.self)
+    private let setRegistered = load("CGSSetRegisteredCursor", SetRegistered.self)
+    private let removeRegistered = load("CGSRemoveRegisteredCursor", Remove.self)
+    private let unregisterCore = load("CoreCursorUnregisterAll", WithConnection.self)
+    private let setCore = load("CoreCursorSet", WithNumber.self)
+    private let setSystemDefined = load("CGSSetSystemDefinedCursor", WithNumber.self)
+    private let dockOverride = load("CGSSetDockCursorOverride", WithFlag.self)
+    private let getScale = load("CGSGetCursorScale", GetScale.self)
+    private let setScale = load("CGSSetCursorScale", SetScale.self)
+    private let systemName = load("CGSCursorNameForSystemCursor", Name.self)
+    private let currentSeed = load("CGSCurrentCursorSeed", Seed.self)
 
     func letCursorChangeInBackground() {
-        guard !changesInBackground,
-            let connection = dlsym(handle, "_CGSDefaultConnection"),
-            let setProperty = dlsym(handle, "CGSSetConnectionProperty")
-        else { return }
-        let id = unsafeBitCast(connection, to: Connection.self)()
-        let error = unsafeBitCast(setProperty, to: SetProperty.self)(
-            id, id, "SetsCursorInBackground" as CFString, kCFBooleanTrue
+        _ = setProperty?(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    func namedCursors() -> [String] {
+        guard let systemName else { return [] }
+        let names = (0..<128).compactMap { systemName(Int32($0)).map { String(cString: $0) } }
+        return Array(Set(names)).sorted()
+    }
+
+    func copy(_ name: String) -> CursorImages? {
+        var size = CGSize.zero
+        var hotSpot = CGPoint.zero
+        var frames: UInt = 0
+        var duration: CGFloat = 0
+        var images: Unmanaged<CFArray>?
+        guard copyImages?(connection, name, &size, &hotSpot, &frames, &duration, &images) == 0,
+            let list = images?.takeRetainedValue() as? [CGImage], !list.isEmpty
+        else { return nil }
+        return CursorImages(size: size, hotSpot: hotSpot, frames: Int(frames), duration: duration, images: list)
+    }
+
+    func register(_ name: String, _ cursor: CursorImages) {
+        var seed: Int32 = 0
+        _ = registerImages?(
+            connection, name, true, true, cursor.size, cursor.hotSpot, UInt(cursor.frames), cursor.duration,
+            cursor.images as CFArray, &seed
         )
-        changesInBackground = error == 0
+    }
+
+    func setCurrent(_ name: String) {
+        var seed: Int32 = 0
+        _ = setRegistered?(connection, name, &seed)
+    }
+
+    func remove(_ name: String) {
+        _ = removeRegistered?(connection, name, false)
+    }
+
+    func unregisterAll() {
+        _ = unregisterCore?(connection)
+        for number in Int32(0)...43 {
+            _ = setCore?(connection, number)
+        }
+    }
+
+    func setDockOverride(_ overrides: Bool) {
+        dockOverride?(connection, overrides)
+    }
+
+    func refresh() {
+        _ = setSystemDefined?(connection, 0)
+        var scale: Float = 1
+        guard getScale?(connection, &scale) == 0 else { return }
+        _ = setScale?(connection, scale + 0.01)
+        _ = setScale?(connection, scale)
+    }
+
+    func seed() -> Int32 {
+        currentSeed?() ?? 0
     }
 }

@@ -95,3 +95,13 @@
 - [x] Sign with Developer ID and notarize
 - [x] Build the DMG
 - [x] Publish the GitHub release
+
+## Real pointer cursor
+
+- [x] Make the custom cursor 15% smaller (20 pt to 17 pt)
+- [x] Replace the real pointer instead of drawing an overlay, so a second cursor can never show
+  - [x] Unregister the system cursors, then register the custom image under every system cursor name and number
+  - [x] Keep it set over apps with their own cursors by watching the cursor seed on a background thread
+  - [x] Hold it over the Dock with the Dock cursor override, and refresh after app switches, wake and display changes
+  - [x] Save the system cursors before replacing them and put them back when the option is turned off or Attenol quits
+- [x] Build and install on this Mac
