@@ -44,6 +44,8 @@
   - [x] Wallpaper only: black cover below the desktop icons
   - [x] Remember the choice between launches
   - [x] Hide the system pointer again whenever another app shows it, so two cursors never linger
+  - [x] Give the system pointer the custom image too, so the Dock and other apps that force it visible still show the custom cursor
+  - [x] While a password field has secure input, show the real pointer instead of the overlay, which password dialogs cover
 - [x] Bump the version to 1.1
 - [x] Build and install on this Mac
 - [x] Commit and push to GitHub

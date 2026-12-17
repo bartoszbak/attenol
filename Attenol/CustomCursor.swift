@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 @MainActor
 final class CustomCursor {
@@ -25,6 +26,11 @@ final class CustomCursor {
     private var burstTimer: Timer?
     private var lastMove = Date.distantPast
     private var hides = 0
+    private var ownSeed: Int32?
+    private lazy var pointer = NSCursor(
+        image: Self.image(NSSize(width: Self.side, height: Self.side)),
+        hotSpot: NSPoint(x: Self.tip.x * Self.side / 180, y: Self.tip.y * Self.side / 180)
+    )
     private var isSuspended = false
 
     func update() {
@@ -96,9 +102,22 @@ final class CustomCursor {
         burstTimer = nil
         showSystemCursor()
         window?.orderOut(nil)
+        if ownSeed != nil {
+            ownSeed = nil
+            NSCursor.arrow.set()
+        }
     }
 
     private func follow() {
+        if windowServer.cursorSeed() != ownSeed {
+            pointer.set()
+            ownSeed = windowServer.cursorSeed()
+        }
+        guard !IsSecureEventInputEnabled() else {
+            showSystemCursor()
+            window?.orderOut(nil)
+            return
+        }
         let window = self.window ?? makeWindow()
         let mouse = NSEvent.mouseLocation
         let scale = Self.side / 180
@@ -203,10 +222,17 @@ private final class WindowServer {
     private typealias Connection = @convention(c) () -> Int32
     private typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
     private typealias Visible = @convention(c) () -> Int32
+    private typealias Seed = @convention(c) () -> Int32
 
     private let handle = UnsafeMutableRawPointer(bitPattern: -2)
     private var changesInBackground = false
     private lazy var visible: Visible? = dlsym(handle, "CGCursorIsVisible").map { unsafeBitCast($0, to: Visible.self) }
+
+    private lazy var seed: Seed? = dlsym(handle, "CGSCurrentCursorSeed").map { unsafeBitCast($0, to: Seed.self) }
+
+    func cursorSeed() -> Int32 {
+        seed?() ?? 0
+    }
 
     func isCursorVisible() -> Bool {
         visible.map { $0() != 0 } ?? false
