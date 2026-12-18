@@ -1,4 +1,5 @@
 import AppKit
+import MachO
 
 @MainActor
 final class CustomCursor {
@@ -55,15 +56,22 @@ final class CustomCursor {
         let cursor = Self.cursor()
         var pending = defaults.dictionary(forKey: Self.originalsKey) as? [String: Bool] ?? [:]
         for name in registrationNames where pending[name] == nil && server.copy(name)?.matches(cursor) == true {
-            pending[name] = Backup.load(name) != nil
+            pending[name] = Backup.load(name).map { !$0.matches(cursor) } ?? false
         }
         defaults.set(pending, forKey: Self.originalsKey)
         server.setDockOverride(false)
         server.unregisterAll()
         for (name, hadOriginal) in pending {
-            if hadOriginal {
-                guard let original = Backup.load(name), server.register(name, original) else { continue }
-            } else if server.copy(name) != nil && !server.remove(name) {
+            let saved = hadOriginal ? Backup.load(name) : nil
+            if let saved, !saved.matches(cursor) {
+                guard server.register(name, saved) else { continue }
+            } else if let current = server.copy(name), current.matches(cursor) {
+                if let original = server.factoryCursor(name) {
+                    guard server.register(name, original) else { continue }
+                } else if !server.remove(name) {
+                    continue
+                }
+            } else if hadOriginal && saved == nil && server.copy(name) == nil {
                 continue
             }
             pending.removeValue(forKey: name)
@@ -88,8 +96,8 @@ final class CustomCursor {
                 continue
             }
             if current.matches(cursor) {
-                originals[name] = Backup.load(name) != nil
-            } else if Backup.save(name, current) {
+                originals[name] = Backup.load(name).map { !$0.matches(cursor) } ?? false
+            } else if current.frames <= 24 && Backup.save(name, current) {
                 originals[name] = true
             }
         }
@@ -212,7 +220,9 @@ struct CursorImages {
     var images: [CGImage]
 
     func matches(_ other: CursorImages) -> Bool {
-        size == other.size && hotSpot == other.hotSpot
+        // WindowServer rounds hotspot coordinates to single precision.
+        size == other.size && Float(hotSpot.x) == Float(other.hotSpot.x) &&
+            Float(hotSpot.y) == Float(other.hotSpot.y)
     }
 }
 
@@ -338,6 +348,13 @@ private final class CursorServer: @unchecked Sendable {
         return Array(Set(names)).sorted()
     }
 
+    func factoryCursor(_ name: String) -> CursorImages? {
+        guard let systemName, let id = (0..<128).first(where: {
+            systemName(Int32($0)).map { String(cString: $0) == name } ?? false
+        }) else { return nil }
+        return FactoryCursors.load(id)
+    }
+
     func copy(_ name: String) -> CursorImages? {
         var size = CGSize.zero
         var hotSpot = CGPoint.zero
@@ -388,5 +405,73 @@ private final class CursorServer: @unchecked Sendable {
 
     func seed() -> Int32 {
         currentSeed?() ?? 0
+    }
+}
+
+// Older releases sometimes overwrote both the registration and its backup.
+// Read the factory artwork from the installed OS only for those damaged entries.
+private enum FactoryCursors {
+    static func load(_ id: Int) -> CursorImages? {
+        let path = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/CursorAsset"
+        guard let library = dlopen(path, RTLD_LAZY | RTLD_LOCAL) else { return nil }
+        defer { dlclose(library) }
+        guard let table = dlsym(library, "cursors") else { return nil }
+        var info = Dl_info()
+        guard dladdr(table, &info) != 0, let base = info.dli_fbase else { return nil }
+        let header = base.assumingMemoryBound(to: mach_header_64.self)
+        func section(_ segment: String) -> Range<UInt>? {
+            var length: UInt = 0
+            guard let data = getsectiondata(header, segment, "__const", &length) else { return nil }
+            let start = UInt(bitPattern: data)
+            return start..<(start + length)
+        }
+        guard let records = section("__DATA_CONST"), let pixels = section("__TEXT") else { return nil }
+        func fits(_ pointer: UnsafeRawPointer, _ bytes: Int, in section: Range<UInt>) -> Bool {
+            let start = UInt(bitPattern: pointer)
+            return section.contains(start) && UInt(bytes) <= section.upperBound - start
+        }
+        for index in 0..<128 {
+            let entry = UnsafeRawPointer(table + index * 16)
+            guard fits(entry, 16, in: records),
+                  let record = entry.load(fromByteOffset: 8, as: UnsafeRawPointer?.self) else { break }
+            guard entry.load(as: Int.self) == id else { continue }
+            guard fits(record, 56, in: records) else { return nil }
+            let size = record.load(as: CGSize.self)
+            let hotSpot = record.load(fromByteOffset: 16, as: CGPoint.self)
+            let frames = record.load(fromByteOffset: 32, as: Int.self)
+            let duration = record.load(fromByteOffset: 40, as: Float.self)
+            let count = record.load(fromByteOffset: 48, as: Int.self)
+            guard (1...128).contains(frames), (1...16).contains(count),
+                  fits(record, 56 + count * 8, in: records) else { return nil }
+            var images: [CGImage] = []
+            for index in 0..<count {
+                guard let bitmap = record.load(fromByteOffset: 56 + index * 8, as: UnsafeRawPointer?.self),
+                      fits(bitmap, 32, in: pixels) else { return nil }
+                let width = bitmap.load(as: Int.self)
+                let height = bitmap.load(fromByteOffset: 8, as: Int.self)
+                guard (1...4096).contains(width), (1...4096).contains(height) else { return nil }
+                let frameBytes = width * height * 4
+                let length = frameBytes * frames
+                guard fits(bitmap + 32, length, in: pixels) else { return nil }
+                // CoreGraphics accepts up to 24 frames. Keep the factory wait animation's loop duration.
+                let frameCount = min(frames, 24)
+                var data = Data(capacity: frameBytes * frameCount)
+                for frame in 0..<frameCount {
+                    let source = bitmap + 32 + (frame * frames / frameCount) * frameBytes
+                    data.append(source.assumingMemoryBound(to: UInt8.self), count: frameBytes)
+                }
+                guard let provider = CGDataProvider(data: data as CFData),
+                      let image = CGImage(width: width, height: height * frameCount, bitsPerComponent: 8,
+                        bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)],
+                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+                else { return nil }
+                images.append(image)
+            }
+            let frameCount = min(frames, 24)
+            return CursorImages(size: size, hotSpot: hotSpot, frames: frameCount,
+                                duration: Double(duration) * Double(frames) / Double(frameCount), images: images)
+        }
+        return nil
     }
 }

@@ -117,3 +117,5 @@
 - [x] Fix and verify cursor restoration in 1.3.3
 - [x] Sign, notarize and install 1.3.3
 - [x] Push main and publish the 1.3.3 release
+- [x] Diagnose and fix the visible custom pointer with the preference off
+- [x] Install the notarized 1.3.4 build and publish the correction
