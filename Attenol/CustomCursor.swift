@@ -4,6 +4,7 @@ import AppKit
 final class CustomCursor {
     private static let key = "useCustomCursor"
     private static let appliedKey = "customCursorApplied"
+    private static let originalsKey = "cursorRegistrationOriginals"
     private static let side: CGFloat = 17
     private static let tip = CGPoint(x: 14.5, y: 14.5)
     private static let ownName = "com.bartbak.attenol.cursor"
@@ -24,9 +25,25 @@ final class CustomCursor {
     func update() {
         if isEnabled {
             apply()
-        } else if watcher != nil || UserDefaults.standard.bool(forKey: Self.appliedKey) {
+        } else if watcher != nil || needsRestore {
             restore()
+        } else {
+            // Older versions could clear the applied flag while leaving registrations behind.
+            let cursor = Self.cursor()
+            if registrationNames.contains(where: { server.copy($0)?.matches(cursor) == true }) {
+                restore()
+            }
         }
+    }
+
+    var needsRestore: Bool {
+        UserDefaults.standard.bool(forKey: Self.appliedKey) ||
+            UserDefaults.standard.dictionary(forKey: Self.originalsKey) != nil
+    }
+
+    private var registrationNames: [String] {
+        let numbered = (0...43).map { "com.apple.cursor.\($0)" }
+        return Set(server.namedCursors() + numbered + [Self.ownName]).subtracting(Self.kept).sorted()
     }
 
     func restore() {
@@ -34,31 +51,54 @@ final class CustomCursor {
         observers = []
         watcher?.stop()
         watcher = nil
-        server.unregisterAll()
-        for name in server.namedCursors() where !Self.kept.contains(name) {
-            if let original = Backup.load(name) {
-                server.register(name, original)
-            }
+        let defaults = UserDefaults.standard
+        let cursor = Self.cursor()
+        var pending = defaults.dictionary(forKey: Self.originalsKey) as? [String: Bool] ?? [:]
+        for name in registrationNames where pending[name] == nil && server.copy(name)?.matches(cursor) == true {
+            pending[name] = Backup.load(name) != nil
         }
-        server.remove(Self.ownName)
+        defaults.set(pending, forKey: Self.originalsKey)
         server.setDockOverride(false)
+        server.unregisterAll()
+        for (name, hadOriginal) in pending {
+            if hadOriginal {
+                guard let original = Backup.load(name), server.register(name, original) else { continue }
+            } else if server.copy(name) != nil && !server.remove(name) {
+                continue
+            }
+            pending.removeValue(forKey: name)
+        }
         server.refresh()
-        UserDefaults.standard.set(false, forKey: Self.appliedKey)
+        if pending.isEmpty {
+            defaults.removeObject(forKey: Self.originalsKey)
+        } else {
+            defaults.set(pending, forKey: Self.originalsKey)
+        }
+        defaults.set(!pending.isEmpty, forKey: Self.appliedKey)
     }
 
     private func apply() {
         server.letCursorChangeInBackground()
         let cursor = Self.cursor()
-        let named = server.namedCursors().filter { !Self.kept.contains($0) }
-        for name in named {
-            if let current = server.copy(name), !current.matches(cursor) {
-                Backup.save(name, current)
+        let defaults = UserDefaults.standard
+        var originals = defaults.dictionary(forKey: Self.originalsKey) as? [String: Bool] ?? [:]
+        for name in registrationNames where originals[name] == nil {
+            guard let current = server.copy(name) else {
+                originals[name] = false
+                continue
+            }
+            if current.matches(cursor) {
+                originals[name] = Backup.load(name) != nil
+            } else if Backup.save(name, current) {
+                originals[name] = true
             }
         }
+        defaults.set(originals, forKey: Self.originalsKey)
         server.unregisterAll()
-        for name in named + (0...43).map({ "com.apple.cursor.\($0)" }) + [Self.ownName] {
-            server.register(name, cursor)
-            server.setCurrent(name)
+        for name in originals.keys {
+            if server.register(name, cursor) {
+                server.setCurrent(name)
+            }
         }
         server.setCurrent(Self.ownName)
         server.setDockOverride(true)
@@ -181,9 +221,9 @@ private enum Backup {
         URL.applicationSupportDirectory.appending(path: "Attenol/Cursors", directoryHint: .isDirectory)
     }
 
-    static func save(_ name: String, _ cursor: CursorImages) {
+    static func save(_ name: String, _ cursor: CursorImages) -> Bool {
         let pictures = cursor.images.compactMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
-        guard pictures.count == cursor.images.count else { return }
+        guard pictures.count == cursor.images.count else { return false }
         let record: [String: Any] = [
             "width": cursor.size.width, "height": cursor.size.height,
             "hotX": cursor.hotSpot.x, "hotY": cursor.hotSpot.y,
@@ -191,8 +231,8 @@ private enum Backup {
         ]
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? PropertyListSerialization.data(fromPropertyList: record, format: .binary, options: 0)
-        else { return }
-        try? data.write(to: folder.appending(path: name + ".plist"))
+        else { return false }
+        return (try? data.write(to: folder.appending(path: name + ".plist"), options: .atomic)) != nil
     }
 
     static func load(_ name: String) -> CursorImages? {
@@ -245,7 +285,7 @@ private final class SeedWatcher: @unchecked Sendable {
 
     func stop() {
         lock.withLock { running = false }
-        _ = finished.wait(timeout: .now() + 0.1)
+        finished.wait()
     }
 }
 
@@ -310,12 +350,12 @@ private final class CursorServer: @unchecked Sendable {
         return CursorImages(size: size, hotSpot: hotSpot, frames: Int(frames), duration: duration, images: list)
     }
 
-    func register(_ name: String, _ cursor: CursorImages) {
+    func register(_ name: String, _ cursor: CursorImages) -> Bool {
         var seed: Int32 = 0
-        _ = registerImages?(
+        return registerImages?(
             connection, name, true, true, cursor.size, cursor.hotSpot, UInt(cursor.frames), cursor.duration,
             cursor.images as CFArray, &seed
-        )
+        ) == 0
     }
 
     func setCurrent(_ name: String) {
@@ -323,8 +363,8 @@ private final class CursorServer: @unchecked Sendable {
         _ = setRegistered?(connection, name, &seed)
     }
 
-    func remove(_ name: String) {
-        _ = removeRegistered?(connection, name, false)
+    func remove(_ name: String) -> Bool {
+        removeRegistered?(connection, name, false) == 0
     }
 
     func unregisterAll() {

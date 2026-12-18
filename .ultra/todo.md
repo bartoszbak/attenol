@@ -113,3 +113,7 @@
 - [x] Sign with Developer ID and notarize
 - [x] Build the DMG
 - [x] Publish the GitHub release
+- [x] Trace why disabling the custom cursor can leave it active
+- [x] Fix and verify cursor restoration in 1.3.3
+- [x] Sign, notarize and install 1.3.3
+- [x] Push main and publish the 1.3.3 release

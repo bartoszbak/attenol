@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if cursor.isEnabled { cursor.restore() }
+        if cursor.isEnabled || cursor.needsRestore { cursor.restore() }
         guard isActive else { return .terminateNow }
         isActive = false
         desktop.hide()
